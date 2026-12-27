@@ -1551,6 +1551,82 @@ void NifFile::Optimize() {
 	DeleteUnreferencedBlocks();
 }
 
+bool NifFile::RestoreSkinDataFromPartitions(NiShape* shape, std::vector<Triangle>& tris) const {
+	auto skinInst = hdr.GetBlock<NiSkinInstance>(shape->SkinInstanceRef());
+	if (!skinInst)
+		return false;
+
+	auto skinPart = hdr.GetBlock(skinInst->skinPartitionRef);
+	if (!skinPart)
+		return false;
+
+	const bool triangulated = skinPart->ConvertStripsToTriangles();
+
+	if (tris.empty()) {
+		skinPart->PrepareTrueTriangles();
+
+		const uint16_t numVerts = shape->GetNumVertices();
+		for (auto& part : skinPart->partitions) {
+			// Invalid triangles are only removed from the shape on load, not from the partitions
+			auto& partTris = part.trueTriangles;
+			auto invalid = std::remove_if(partTris.begin(), partTris.end(), [&](const Triangle& t) {
+				return t.p1 >= numVerts || t.p2 >= numVerts || t.p3 >= numVerts;
+			});
+
+			if (invalid != partTris.end()) {
+				partTris.erase(invalid, partTris.end());
+				part.numTriangles = static_cast<uint16_t>(partTris.size());
+				part.triangles.clear();
+			}
+
+			tris.insert(tris.end(), partTris.begin(), partTris.end());
+		}
+	}
+
+	auto skinData = hdr.GetBlock(skinInst->dataRef);
+	if (!skinData)
+		return triangulated;
+
+	for (auto& bone : skinData->bones)
+		if (!bone.vertexWeights.empty())
+			return triangulated;
+
+	// A vertex can be mapped by several partitions, only take its weights once
+	std::vector<bool> vertDone(shape->GetNumVertices(), false);
+	for (auto& part : skinPart->partitions) {
+		if (!part.hasVertexMap || !part.hasVertexWeights || !part.hasBoneIndices)
+			continue;
+
+		for (size_t i = 0; i < part.vertexMap.size(); i++) {
+			const uint16_t v = part.vertexMap[i];
+			if (v >= vertDone.size() || vertDone[v])
+				continue;
+
+			const auto& w = part.vertexWeights[i];
+			const auto& b = part.boneIndices[i];
+			const float weights[4] = {w.w1, w.w2, w.w3, w.w4};
+			const uint8_t ids[4] = {b.i1, b.i2, b.i3, b.i4};
+
+			for (int j = 0; j < 4; j++) {
+				if (weights[j] <= 0.0f || ids[j] >= part.bones.size())
+					continue;
+
+				const uint16_t boneIndex = part.bones[ids[j]];
+				if (boneIndex < skinData->bones.size()) {
+					skinData->bones[boneIndex].vertexWeights.emplace_back(v, weights[j]);
+					vertDone[v] = true;
+				}
+			}
+		}
+	}
+
+	for (auto& bone : skinData->bones)
+		bone.numVertices = static_cast<uint16_t>(bone.vertexWeights.size());
+
+	skinData->hasVertWeights = 1;
+	return triangulated;
+}
+
 OptResult NifFile::OptimizeFor(OptOptions& options) {
 	OptResult result;
 
@@ -1588,6 +1664,10 @@ OptResult NifFile::OptimizeFor(OptOptions& options) {
 
 			std::vector<Triangle> triangles;
 			geomData->GetTriangles(triangles);
+
+			// Skinned trees only store their triangles and weights in the partitions
+			if (RestoreSkinDataFromPartitions(shape, triangles))
+				result.shapesPartTriangulated.push_back(shapeName);
 
 			if (!options.removeParallax)
 				removeVertexColors = false;
@@ -1762,10 +1842,6 @@ OptResult NifFile::OptimizeFor(OptOptions& options) {
 					if (skinInst) {
 						auto skinPart = hdr.GetBlock(skinInst->skinPartitionRef);
 						if (skinPart) {
-							bool triangulated = skinPart->ConvertStripsToTriangles();
-							if (triangulated)
-								result.shapesPartTriangulated.push_back(shapeName);
-
 							for (uint32_t partID = 0; partID < skinPart->numPartitions; partID++) {
 								NiSkinPartition::PartitionBlock& part = skinPart->partitions[partID];
 
@@ -1800,7 +1876,9 @@ OptResult NifFile::OptimizeFor(OptOptions& options) {
 									}
 								}
 
-								part.GenerateTrueTrianglesFromMappedTriangles();
+								// Already filled if the shape's triangles were restored from the partitions
+								if (part.trueTriangles.empty())
+									part.GenerateTrueTrianglesFromMappedTriangles();
 								part.triangles = part.trueTriangles;
 							}
 							skinPart->bMappedIndices = false;
@@ -1854,6 +1932,10 @@ OptResult NifFile::OptimizeFor(OptOptions& options) {
 
 			std::vector<Triangle> triangles;
 			bsTriShape->GetTriangles(triangles);
+
+			// Skinned trees only store their weights in the partitions
+			if (RestoreSkinDataFromPartitions(shape, triangles))
+				result.shapesPartTriangulated.push_back(shapeName);
 
 			if (!options.removeParallax)
 				removeVertexColors = false;
@@ -1993,10 +2075,6 @@ OptResult NifFile::OptimizeFor(OptOptions& options) {
 					if (skinInst) {
 						auto skinPart = hdr.GetBlock(skinInst->skinPartitionRef);
 						if (skinPart) {
-							bool triangulated = skinPart->ConvertStripsToTriangles();
-							if (triangulated)
-								result.shapesPartTriangulated.push_back(shapeName);
-
 							for (uint32_t partID = 0; partID < skinPart->numPartitions; partID++) {
 								NiSkinPartition::PartitionBlock& part = skinPart->partitions[partID];
 

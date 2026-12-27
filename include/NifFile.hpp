@@ -97,6 +97,10 @@ public:
 	// Update geometry bounds and delete unreferenced blocks
 	void Optimize();
 
+	// Fills in tris (if empty) and the NiSkinData weights (if there are none) from the skin partitions,
+	// for shapes like skinned trees that only store them there. Returns true if strips were triangulated.
+	bool RestoreSkinDataFromPartitions(NiShape* shape, std::vector<Triangle>& tris) const;
+
 	// Optimizes/converts the file using OptOptions and returns OptResult.
 	// For use with LE and SE files only.
 	OptResult OptimizeFor(OptOptions& options);

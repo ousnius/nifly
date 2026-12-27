@@ -422,6 +422,212 @@ TEST_CASE("Load, optimize (LE to SE, dynamic) and save file", "[NifFile]") {
 	REQUIRE(CompareBinaryFiles(fileOutput, fileExpected));
 }
 
+// Collects triangle count and total weight of all skin partitions, checking that every mapped vertex is weighted.
+static std::pair<size_t, float> SumSkinPartitions(NifFile& nif) {
+	size_t numTris = 0;
+	float weightSum = 0.0f;
+	for (auto& shape : nif.GetShapes()) {
+		auto skinInst = nif.GetHeader().GetBlock<NiSkinInstance>(shape->SkinInstanceRef());
+		if (!skinInst)
+			continue;
+
+		auto skinPart = nif.GetHeader().GetBlock(skinInst->skinPartitionRef);
+		REQUIRE(skinPart);
+		for (auto& part : skinPart->partitions) {
+			numTris += part.numTriangles;
+			for (auto& w : part.vertexWeights) {
+				const float vertSum = w.w1 + w.w2 + w.w3 + w.w4;
+				CHECK(vertSum == Catch::Approx(1.0f).margin(0.01));
+				weightSum += vertSum;
+			}
+		}
+	}
+	return {numTris, weightSum};
+}
+
+TEST_CASE("Optimize (LE to SE) keeps triangles and weights only stored in partitions", "[NifFile]") {
+	const auto fileInput = std::get<0>(GetFileTuple("TestNifFile_Optimize_LE_to_SE", nifSuffix));
+
+	OptOptions options;
+	options.targetVersion = NiVersion::getSSE();
+
+	NifFile reference;
+	REQUIRE(reference.Load(fileInput) == 0);
+	reference.OptimizeFor(options);
+	const auto expected = SumSkinPartitions(reference);
+	REQUIRE(expected.first > 0);
+
+	// Strip the data the same way skinned trees do
+	NifFile nif;
+	REQUIRE(nif.Load(fileInput) == 0);
+	for (auto& shape : nif.GetShapes()) {
+		auto skinInst = nif.GetHeader().GetBlock<NiSkinInstance>(shape->SkinInstanceRef());
+		if (!skinInst)
+			continue;
+
+		auto shapeData = nif.GetHeader().GetBlock<NiTriShapeData>(shape->DataRef());
+		REQUIRE(shapeData);
+		shapeData->SetTriangles({});
+
+		auto skinData = nif.GetHeader().GetBlock(skinInst->dataRef);
+		REQUIRE(skinData);
+		skinData->hasVertWeights = 0;
+		for (auto& bone : skinData->bones) {
+			bone.vertexWeights.clear();
+			bone.numVertices = 0;
+		}
+	}
+
+	nif.OptimizeFor(options);
+
+	const auto actual = SumSkinPartitions(nif);
+	CHECK(actual.first == expected.first);
+	CHECK(actual.second == Catch::Approx(expected.second));
+}
+
+TEST_CASE("Optimize (SE to LE) keeps weights only stored in partitions", "[NifFile]") {
+	const auto fileInput = std::get<0>(GetFileTuple("TestNifFile_Skinned_NoNiSkinDataWeights", nifSuffix));
+
+	NifFile nif;
+	REQUIRE(nif.Load(fileInput) == 0);
+	const auto expected = SumSkinPartitions(nif);
+	REQUIRE(expected.first > 0);
+
+	OptOptions options;
+	options.targetVersion = NiVersion::getSK();
+	REQUIRE_FALSE(nif.OptimizeFor(options).versionMismatch);
+
+	const auto actual = SumSkinPartitions(nif);
+	CHECK(actual.first == expected.first);
+	CHECK(actual.second == Catch::Approx(expected.second));
+}
+
+// Two quads with a partition each, with triangles and weights only stored in the partitions like in skinned trees.
+struct PartitionOnlySkin {
+	NifFile nif;
+	NiSkinInstance* skinInst = nullptr;
+	NiSkinPartition* skinPart = nullptr;
+
+	PartitionOnlySkin() {
+		nif.Create(NiVersion::getSK());
+
+		const std::vector<Vector3> verts = {{0.0f, 0.0f, 0.0f}, {1.0f, 0.0f, 0.0f}, {1.0f, 1.0f, 0.0f}, {0.0f, 1.0f, 0.0f},
+											{2.0f, 0.0f, 0.0f}, {3.0f, 0.0f, 0.0f}, {3.0f, 1.0f, 0.0f}, {2.0f, 1.0f, 0.0f}};
+		const std::vector<Triangle> tris = {{0, 1, 2}, {0, 2, 3}, {4, 5, 6}, {4, 6, 7}};
+		const std::vector<Vector2> uvs(verts.size());
+
+		auto shape = nif.CreateShapeFromData("Shape", &verts, &tris, &uvs);
+		REQUIRE(shape);
+		nif.CreateSkinning(shape);
+		nif.AddNode("Bone", MatTransform());
+		nif.SetShapeBoneList(shape, {"Bone"});
+
+		auto shapeData = nif.GetHeader().GetBlock<NiTriShapeData>(shape->DataRef());
+		REQUIRE(shapeData);
+		shapeData->SetTriangles({});
+
+		skinInst = nif.GetHeader().GetBlock<NiSkinInstance>(shape->SkinInstanceRef());
+		REQUIRE(skinInst);
+		skinPart = nif.GetHeader().GetBlock(skinInst->skinPartitionRef);
+		REQUIRE(skinPart);
+
+		skinPart->triParts.clear();
+		skinPart->partitions.clear();
+		skinPart->partitions.resize(2);
+		skinPart->numPartitions = 2;
+
+		for (uint16_t p = 0; p < 2; p++) {
+			auto& part = skinPart->partitions[p];
+			part.hasVertexMap = part.hasVertexWeights = part.hasBoneIndices = part.hasFaces = true;
+			part.bones = {0};
+			part.numBones = 1;
+			part.numWeightsPerVertex = 4;
+			for (uint16_t i = 0; i < 4; i++)
+				part.vertexMap.push_back(static_cast<uint16_t>(p * 4 + i));
+			part.numVertices = 4;
+			part.vertexWeights.resize(4);
+			for (auto& w : part.vertexWeights)
+				w.w1 = 1.0f;
+			part.boneIndices.resize(4);
+			part.triangles = {{0, 1, 2}, {0, 2, 3}};
+			part.numTriangles = 2;
+		}
+
+		auto bsdSkinInst = dynamic_cast<BSDismemberSkinInstance*>(skinInst);
+		if (bsdSkinInst)
+			bsdSkinInst->partitions.resize(2);
+	}
+
+	std::vector<Triangle> OptimizeToSSE() {
+		OptOptions options;
+		options.targetVersion = NiVersion::getSSE();
+		REQUIRE_FALSE(nif.OptimizeFor(options).versionMismatch);
+
+		std::vector<Triangle> tris;
+		nif.GetShapes().front()->GetTriangles(tris);
+		return tris;
+	}
+};
+
+TEST_CASE("Optimize (LE to SE) triangulates partition strips without NiSkinData", "[NifFile]") {
+	PartitionOnlySkin skin;
+	skin.skinInst->dataRef.Clear();
+	for (auto& part : skin.skinPart->partitions) {
+		part.triangles.clear();
+		part.strips = {{0, 1, 3, 2}};
+		part.stripLengths = {4};
+		part.numStrips = 1;
+	}
+
+	CHECK(skin.OptimizeToSSE().size() == 4);
+	for (auto& part : skin.skinPart->partitions) {
+		CHECK(part.numStrips == 0);
+		CHECK(part.trueTriangles.size() == 2);
+	}
+}
+
+TEST_CASE("Optimize (LE to SE) drops partition triangles past the last vertex", "[NifFile]") {
+	PartitionOnlySkin skin;
+	skin.skinPart->partitions[1].vertexMap[3] = 100;
+
+	const auto tris = skin.OptimizeToSSE();
+	CHECK(tris.size() == 3);
+	for (auto& t : tris)
+		CHECK((t.p1 < 8 && t.p2 < 8 && t.p3 < 8));
+
+	REQUIRE(skin.skinPart->partitions.size() == 2);
+	CHECK(skin.skinPart->partitions[0].trueTriangles.size() == 2);
+	CHECK(skin.skinPart->partitions[1].trueTriangles.size() == 1);
+}
+
+TEST_CASE("Optimize (LE to SE) keeps partitions with an invalid mapped triangle", "[NifFile]") {
+	PartitionOnlySkin skin;
+	skin.skinPart->partitions[1].triangles[1].p3 = 50;
+
+	CHECK(skin.OptimizeToSSE().size() == 3);
+	REQUIRE(skin.skinPart->partitions.size() == 2);
+	CHECK(skin.skinPart->partitions[0].trueTriangles.size() == 2);
+	CHECK(skin.skinPart->partitions[1].trueTriangles.size() == 1);
+}
+
+TEST_CASE("Optimize (LE to SE) takes shared vertex weights from the partition that has them", "[NifFile]") {
+	PartitionOnlySkin skin;
+	// Vertex 0 is in both partitions, but unweighted in the first one
+	skin.skinPart->partitions[0].vertexWeights[0].w1 = 0.0f;
+	skin.skinPart->partitions[1].vertexMap[0] = 0;
+
+	skin.OptimizeToSSE();
+
+	auto skinData = skin.nif.GetHeader().GetBlock(skin.skinInst->dataRef);
+	REQUIRE(skinData);
+	REQUIRE(skinData->bones.size() == 1);
+	size_t numWeights = 0;
+	for (auto& w : skinData->bones[0].vertexWeights)
+		if (w.index == 0 && w.weight == 1.0f)
+			numWeights++;
+	CHECK(numWeights == 1);
+}
+
 TEST_CASE("Load, optimize (SE to LE) and save file", "[NifFile]") {
 	constexpr auto fileName = "TestNifFile_Optimize_SE_to_LE";
 	const auto [fileInput, fileOutput, fileExpected] = GetFileTuple(fileName, nifSuffix);
